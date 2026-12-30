@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>管理控制台 · Update Relay</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1 class="brand-title">Update Relay</h1>
+        <span class="brand-sub">GitHub Release 按需中转与 1 小时自动清理</span>
+      </div>
+      <div class="topbar-actions">
+        <button type="button" id="refresh-all-btn">刷新面板</button>
+        <button type="button" id="purge-all-btn" class="btn-danger">一键清理全部缓存</button>
+        <form method="POST" action="/admin/logout" style="margin:0;">
+          <button type="submit">退出登录</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="stats-strip" aria-label="缓存运行概览">
+      <div class="stat-cell">
+        <div class="stat-label">缓存磁盘占用</div>
+        <div class="stat-value" id="stat-usage">{{ stats.total_mb }} / {{ stats.max_cache_mb }} MB</div>
+      </div>
+      <div class="stat-cell">
+        <div class="stat-label">已缓存文件数</div>
+        <div class="stat-value" id="stat-files">{{ stats.file_count }}</div>
+      </div>
+      <div class="stat-cell">
+        <div class="stat-label">清理策略</div>
+        <div class="stat-value" style="font-size: 1rem;">
+          {{ stats.ttl_seconds // 60 }} 分钟 · {{ "滑动续期" if stats.ttl_mode == "sliding" else "固定过期" }}
+        </div>
+      </div>
+      <div class="stat-cell">
+        <div class="stat-label">白名单仓库数</div>
+        <div class="stat-value" id="stat-repos">{{ repos | length }}</div>
+      </div>
+      <div class="stat-cell">
+        <div class="stat-label">GitHub API 剩余额度</div>
+        <div class="stat-value" id="stat-ratelimit" style="font-size: 1rem;">
+          {% if github_rate_limit and github_rate_limit.remaining is not none %}
+            {{ github_rate_limit.remaining }} / {{ github_rate_limit.limit }}
+          {% else %}
+            暂无记录（未触发回源）
+          {% endif %}
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="policy-heading">
+      <h2 id="policy-heading" style="margin: 0 0 0.875rem; font-size: 1rem;">缓存容量与清理策略设置</h2>
+      <form id="policy-form" class="form-row">
+        <div class="field" style="flex: 1 1 150px;">
+          <label for="max-cache-mb">缓存磁盘上限（MB）</label>
+          <input type="number" id="max-cache-mb" name="max_cache_mb" min="10" step="1" value="{{ settings.max_cache_mb }}" required>
+        </div>
+        <div class="field" style="flex: 1 1 160px;">
+          <label for="cache-ttl-min">文件保留时长（分钟）</label>
+          <input type="number" id="cache-ttl-min" name="cache_ttl_min" min="1" step="1" value="{{ (settings.cache_ttl_seconds // 60) or 1 }}" required>
+        </div>
+        <div class="field" style="flex: 1 1 160px;">
+          <label for="cache-ttl-mode">过期计时模式</label>
+          <select id="cache-ttl-mode" name="cache_ttl_mode">
+            <option value="sliding" {{ 'selected' if settings.cache_ttl_mode == 'sliding' else '' }}>滑动续期（命中刷新）</option>
+            <option value="fixed" {{ 'selected' if settings.cache_ttl_mode == 'fixed' else '' }}>固定过期（首次拉取起算）</option>
+          </select>
+        </div>
+        <div class="field" style="flex: 1 1 150px;">
+          <label for="cleanup-interval">扫描间隔（秒）</label>
+          <input type="number" id="cleanup-interval" name="cleanup_interval_seconds" min="10" step="10" value="{{ settings.cleanup_interval_seconds }}" required>
+        </div>
+        <div class="field" style="flex: 1 1 150px;">
+          <label for="metadata-ttl">元数据缓存（秒）</label>
+          <input type="number" id="metadata-ttl" name="metadata_ttl_seconds" min="5" step="5" value="{{ settings.metadata_ttl_seconds }}" required>
+        </div>
+        <div class="action-group">
+          <button type="submit" class="btn-primary" id="save-policy-btn">保存策略</button>
+          <button type="button" id="run-cleanup-btn">立即清理</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel" aria-labelledby="add-repo-heading">
+      <h2 id="add-repo-heading" style="margin: 0 0 0.875rem; font-size: 1rem;">添加白名单仓库</h2>
+      <form id="add-repo-form" class="form-row" novalidate>
+        <div class="field">
+          <label for="repo-input">GitHub 仓库（owner/repo）</label>
+          <input
+            type="text"
+            id="repo-input"
+            name="repo"
+            placeholder="例如：octocat/hello-world"
+            pattern="^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$"
+            autocorrect="off"
+            autocapitalize="none"
+            spellcheck="false"
+            required
+          >
+        </div>
+        <div class="field">
+          <label for="note-input">备注（可选）</label>
+          <input type="text" id="note-input" name="note" placeholder="例如：桌面端安装包">
+        </div>
+        <button type="submit" class="btn-primary" id="add-repo-submit">添加仓库</button>
+      </form>
+    </section>
+
+    <section aria-labelledby="repos-list-heading">
+      <h2 id="repos-list-heading" class="section-heading">白名单项目与缓存状态</h2>
+      <div id="repos-list" class="repo-list">
+        {% if not repos %}
+        <div class="empty-state">
+          暂无白名单仓库，请在上方添加 <span class="mono">owner/repo</span>。
+        </div>
+        {% endif %}
+
+        {% for r in repos %}
+        <article class="repo-card" data-repo="{{ r.repo }}">
+          <header class="repo-card-header">
+            <div class="repo-identity">
+              <div class="repo-title-row">
+                <h3 class="repo-name">{{ r.repo }}</h3>
+                {% if r.enabled %}
+                <span class="badge badge-on">已启用</span>
+                {% else %}
+                <span class="badge badge-off">已禁用</span>
+                {% endif %}
+                {% if r.latest_tag %}
+                <span class="mono" style="color: var(--text-muted);">{{ r.latest_tag }}</span>
+                {% endif %}
+              </div>
+              <div class="repo-meta-line">
+                {% if r.note %}
+                <span>{{ r.note }}</span>
+                <span>·</span>
+                {% endif %}
+                {% if r.latest_tag %}
+                  {% if r.meta_ttl_remaining > 0 %}
+                  <span>元数据剩余 {{ r.meta_ttl_remaining }}s</span>
+                  {% else %}
+                  <span>元数据已过期（下次请求自动更新）</span>
+                  {% endif %}
+                {% else %}
+                <span>尚未拉取元数据</span>
+                {% endif %}
+              </div>
+            </div>
+
+            <div class="action-group">
+              <button
+                type="button"
+                class="btn-sm btn-outline-primary toggle-details-btn"
+                aria-expanded="false"
+                aria-controls="details-{{ loop.index }}"
+              >资产详情 ({{ r.merged_assets | length }})</button>
+              <button type="button" class="btn-sm copy-btn" data-copy="{{ r.api_url }}">复制 API</button>
+              <button type="button" class="btn-sm refresh-btn" data-repo="{{ r.repo }}">刷新</button>
+              <details class="more-menu">
+                <summary class="btn btn-sm">更多 ▾</summary>
+                <div class="more-menu-list">
+                  <button
+                    type="button"
+                    class="btn-sm toggle-btn"
+                    data-repo="{{ r.repo }}"
+                    data-next="{{ 'false' if r.enabled else 'true' }}"
+                  >{{ '禁用仓库' if r.enabled else '启用仓库' }}</button>
+                  <button type="button" class="btn-sm purge-repo-btn" data-repo="{{ r.repo }}">清理缓存</button>
+                  <button type="button" class="btn-sm btn-danger delete-repo-btn" data-repo="{{ r.repo }}">删除仓库</button>
+                </div>
+              </details>
+            </div>
+          </header>
+
+          <div id="details-{{ loop.index }}" class="repo-details-panel" hidden>
+            {% if r.merged_assets %}
+            <ul class="unified-asset-list">
+              {% for item in r.merged_assets %}
+              <li class="unified-asset-row">
+                <div class="asset-info">
+                  <span class="asset-name" title="{{ item.tag }} / {{ item.name }}">
+                    {% if item.is_legacy_tag %}[{{ item.tag }}] {% endif %}{{ item.name }}
+                  </span>
+                  {% if item.cached %}
+                  <span class="cache-pill cache-pill-hit">
+                    已缓存 · {{ item.cached.size_human }} · 剩余 {{ (item.cached.ttl_remaining_seconds // 60) }} 分钟 ({{ item.cached.ttl_remaining_seconds }}s)
+                  </span>
+                  {% else %}
+                  <span class="cache-pill cache-pill-miss">未缓存（按需拉取）</span>
+                  {% endif %}
+                </div>
+                <div class="action-group">
+                  <button type="button" class="btn-sm copy-btn" data-copy="{{ item.download_url }}">复制直链</button>
+                  {% if item.cached %}
+                  <button
+                    type="button"
+                    class="btn-sm btn-danger del-file-btn"
+                    data-repo="{{ r.repo }}"
+                    data-tag="{{ item.tag }}"
+                    data-filename="{{ item.name }}"
+                  >删除缓存</button>
+                  {% endif %}
+                </div>
+              </li>
+              {% endfor %}
+            </ul>
+            {% else %}
+            <div class="hint">暂无资产信息，可点击「刷新」拉取最新 Release 列表。</div>
+            {% endif %}
+          </div>
+        </article>
+        {% endfor %}
+      </div>
+    </section>
+  </main>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <h1 id="confirm-title">确认操作</h1>
+    <p id="confirm-message"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" autofocus>取消</button>
+      <button value="confirm" class="btn-danger" id="confirm-ok-btn">确认执行</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const toastEl = document.getElementById('toast');
+    let toastTimer = null;
+    function showToast(msg) {
+      toastEl.textContent = msg;
+      toastEl.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+    }
+
+    const confirmDialog = document.getElementById('confirm-dialog');
+    const confirmTitle = document.getElementById('confirm-title');
+    const confirmMessage = document.getElementById('confirm-message');
+    let pendingConfirm = null;
+
+    function askConfirm(title, message, onConfirm) {
+      confirmTitle.textContent = title;
+      confirmMessage.textContent = message;
+      pendingConfirm = onConfirm;
+      confirmDialog.showModal();
+    }
+
+    confirmDialog.addEventListener('close', async () => {
+      const val = confirmDialog.returnValue;
+      confirmDialog.returnValue = '';
+      const fn = pendingConfirm;
+      pendingConfirm = null;
+      if (val === 'confirm' && typeof fn === 'function') {
+        await fn();
+      }
+    });
+
+    async function apiCall(url, options = {}) {
+      const resp = await fetch(url, {
+        headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+        ...options,
+      });
+      if (resp.status === 401) {
+        location.reload();
+        return null;
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data.detail || `请求失败 (${resp.status})`);
+      }
+      return data;
+    }
+
+    // 添加白名单仓库
+    const addForm = document.getElementById('add-repo-form');
+    const repoInput = document.getElementById('repo-input');
+    const addSubmit = document.getElementById('add-repo-submit');
+
+    repoInput.addEventListener('input', () => repoInput.setCustomValidity(''));
+    addForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (!repoInput.checkValidity()) {
+        repoInput.setCustomValidity('请输入有效的 owner/repo 格式，例如 octocat/hello-world');
+        repoInput.reportValidity();
+        repoInput.focus();
+        return;
+      }
+      addSubmit.disabled = true;
+      try {
+        await apiCall('/api/admin/repos', {
+          method: 'POST',
+          body: JSON.stringify({
+            repo: repoInput.value.trim(),
+            note: document.getElementById('note-input').value.trim(),
+            enabled: true,
+          }),
+        });
+        showToast('已添加仓库，正在刷新...');
+        location.reload();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        addSubmit.disabled = false;
+      }
+    });
+
+    document.getElementById('refresh-all-btn').addEventListener('click', () => location.reload());
+
+    // 保存缓存与清理策略
+    const policyForm = document.getElementById('policy-form');
+    const savePolicyBtn = document.getElementById('save-policy-btn');
+    policyForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      savePolicyBtn.disabled = true;
+      try {
+        const ttlMinutes = Math.max(1, Number(document.getElementById('cache-ttl-min').value));
+        const res = await apiCall('/api/admin/settings', {
+          method: 'PUT',
+          body: JSON.stringify({
+            max_cache_mb: Number(document.getElementById('max-cache-mb').value),
+            cache_ttl_seconds: Math.round(ttlMinutes * 60),
+            cache_ttl_mode: document.getElementById('cache-ttl-mode').value,
+            cleanup_interval_seconds: Number(document.getElementById('cleanup-interval').value),
+            metadata_ttl_seconds: Number(document.getElementById('metadata-ttl').value),
+          }),
+        });
+        showToast('策略已保存并生效');
+        setTimeout(() => location.reload(), 500);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        savePolicyBtn.disabled = false;
+      }
+    });
+
+    document.getElementById('run-cleanup-btn').addEventListener('click', async () => {
+      try {
+        const res = await apiCall('/api/admin/cache/cleanup', { method: 'POST' });
+        showToast(`扫描完成：过期 ${res.expired_removed} 个，LRU 淘汰 ${res.lru_removed} 个`);
+        setTimeout(() => location.reload(), 600);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    document.getElementById('purge-all-btn').addEventListener('click', () => {
+      askConfirm('清理全部缓存', '确定要删除所有已缓存的 Release 文件和元数据吗？', async () => {
+        try {
+          const res = await apiCall('/api/admin/cache/purge', { method: 'POST' });
+          showToast(`已清理 ${res.removed_files} 个缓存文件`);
+          setTimeout(() => location.reload(), 600);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    // 「更多」下拉菜单：支持点击外部、Esc、点击菜单项及鼠标移开自动收起
+    const moreMenus = () => Array.from(document.querySelectorAll('details.more-menu'));
+    document.addEventListener('click', (e) => {
+      for (const m of moreMenus()) {
+        if (m.open && !m.contains(e.target)) m.open = false;
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        for (const m of moreMenus()) m.open = false;
+      }
+    });
+    for (const m of moreMenus()) {
+      let leaveTimer = null;
+      m.addEventListener('toggle', () => {
+        if (m.open) {
+          for (const other of moreMenus()) {
+            if (other !== m) other.open = false;
+          }
+        }
+      });
+      m.addEventListener('mouseleave', () => {
+        if (!m.open) return;
+        leaveTimer = setTimeout(() => { m.open = false; }, 180);
+      });
+      m.addEventListener('mouseenter', () => {
+        clearTimeout(leaveTimer);
+      });
+    }
+
+    document.getElementById('repos-list').addEventListener('click', async (e) => {
+      const btn = e.target.closest('button');
+      if (!btn) return;
+      const parentMenu = btn.closest('details.more-menu');
+      if (parentMenu) parentMenu.open = false;
+
+      if (btn.classList.contains('toggle-details-btn')) {
+        const panel = document.getElementById(btn.getAttribute('aria-controls'));
+        const card = btn.closest('.repo-card');
+        const expanded = btn.getAttribute('aria-expanded') === 'true';
+        btn.setAttribute('aria-expanded', String(!expanded));
+        panel.hidden = expanded;
+        card.classList.toggle('is-open', !expanded);
+        return;
+      }
+
+      if (btn.classList.contains('copy-btn')) {
+        try {
+          await navigator.clipboard.writeText(btn.dataset.copy);
+          showToast('链接已复制到剪贴板');
+        } catch {
+          showToast('复制失败，请手动复制');
+        }
+        return;
+      }
+
+      const repo = btn.dataset.repo;
+      if (btn.classList.contains('toggle-btn')) {
+        const nextEnabled = btn.dataset.next === 'true';
+        try {
+          await apiCall(`/api/admin/repos/${repo}/toggle`, {
+            method: 'PATCH',
+            body: JSON.stringify({ enabled: nextEnabled }),
+          });
+          location.reload();
+        } catch (err) {
+          showToast(err.message);
+        }
+      } else if (btn.classList.contains('refresh-btn')) {
+        btn.disabled = true;
+        try {
+          const res = await apiCall(`/api/admin/repos/${repo}/refresh`, { method: 'POST' });
+          showToast(`已刷新 ${repo} (${res.tag_name || '完成'})`);
+          setTimeout(() => location.reload(), 500);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      } else if (btn.classList.contains('purge-repo-btn')) {
+        askConfirm('清理项目缓存', `确定要清理 ${repo} 的本地文件与元数据缓存吗？`, async () => {
+          try {
+            const res = await apiCall(`/api/admin/repos/${repo}/cache`, { method: 'DELETE' });
+            showToast(`已清理 ${res.removed_files} 个文件`);
+            setTimeout(() => location.reload(), 500);
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      } else if (btn.classList.contains('delete-repo-btn')) {
+        askConfirm('删除白名单仓库', `确定要从白名单中移除 ${repo} 并清理其所有缓存吗？`, async () => {
+          try {
+            await apiCall(`/api/admin/repos/${repo}`, { method: 'DELETE' });
+            location.reload();
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+      } else if (btn.classList.contains('del-file-btn')) {
+        const { tag, filename } = btn.dataset;
+        try {
+          const qs = new URLSearchParams({ repo, tag, filename }).toString();
+          await apiCall(`/api/admin/cache/file?${qs}`, { method: 'DELETE' });
+          location.reload();
+        } catch (err) {
+          showToast(err.message);
+        }
+      }
+    });
+  </script>
+</body>
+</html>
